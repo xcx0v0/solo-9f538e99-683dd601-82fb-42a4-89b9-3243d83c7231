@@ -10,10 +10,21 @@
   6. 两表并行验证（时间窗重叠、快照 id 相同）
   7. 未齐备时 ZIP 下载被拒
   8. 重复重试幂等 / 未知表报错
+  9. 导出进行中动态挂断线
+ 10. 连续备份：无写入时整单复用最新发布的 ZIP（链式复用）
+ 11. 两单之间有已提交写入 -> 只 COPY 变更表，其余复用
+ 12. 已回滚/未提交的写入不妨碍复用；提交后下一单 COPY
+ 13. 取快照后、判定前提交的写入：本单照复用，下一单 COPY
+ 14. 找不到旧包 -> 整单回退全量 COPY
+ 15. 旧包某份 CSV 读不完整 -> 该表回退 COPY，其余照复用
+ 16. 建单指定模拟断线的表强制 COPY，补读仍用原快照
+ 17. 写入计数未就绪 -> 复用判定失败，每单全量 COPY
+ 18. 复用登记不跨服务重启：新运行首单全量 COPY，之后恢复复用
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -93,12 +104,20 @@ class TestBackupFlow(BackupCase):
         # 快照已释放
         self.assertNotIn(job.snapshot_id, backend._holders)
 
-        # ZIP 门禁：齐备后可下载，内容为两份 CSV
+        # ZIP 门禁：齐备后可下载，内容为两份 CSV + manifest.json
         path = mgr.zip_path_if_ready(job.job_id)
         with zipfile.ZipFile(path) as zf:
-            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
-            for name in zf.namelist():
+            self.assertEqual(
+                sorted(zf.namelist()), ["details.csv", "manifest.json", "orders.csv"]
+            )
+            for name in ("orders.csv", "details.csv"):
                 self.assertIn(b"id,data", zf.read(name)[:8])
+            manifest = json.loads(zf.read("manifest.json"))
+        # 首单没有复用来源：两表都是实际 COPY
+        self.assertIsNone(manifest["reuse_source_job_id"])
+        for name in ("orders", "details"):
+            self.assertEqual(manifest["tables"][name]["action"], "copied")
+            self.assertEqual(manifest["tables"][name]["write_count"], 0)
         await mgr.stop()
 
     @async_test
@@ -303,8 +322,276 @@ class TestBackupFlow(BackupCase):
         await mgr.stop()
 
 
-# ---------------- 辅助函数 ----------------
+class TestIncrementalReuse(BackupCase):
+    """增量复用：同一服务运行内，与最新发布的 ZIP 比对已提交写入计数。
 
+    覆盖：连续备份复用、写入后只 COPY 变更表、回滚/未提交不妨碍复用、
+    取快照后提交写入、旧包找不到/CSV 读不完整回退 COPY、断线表强制 COPY。
+    """
+
+    @async_test
+    async def test_10_consecutive_backups_reuse_unchanged_tables(self):
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+        for t in job1.tables.values():
+            self.assertEqual(t.action, "copied")  # 首单无来源，全量 COPY
+
+        # 连续第二单：无任何写入 -> 两表全部复用，且没有发起任何 COPY
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        self.assertIs(job2.status, JobStatus.SUCCEEDED)
+        self.assertEqual(job2.reuse_source_job_id, job1.job_id)
+        for name, t in job2.tables.items():
+            self.assertEqual(t.action, "reused", f"{name} 应复用")
+            self.assertEqual(t.attempts, 0, f"{name} 不应发起 COPY")
+            self.assertEqual(t.reuse_source_job_id, job1.job_id)
+        # job2 的快照没有任何导出记录
+        self.assertFalse(
+            any(snap == job2.snapshot_id for snap, _, _ in backend.export_attempts)
+        )
+        # 复用的 CSV 与上一单字节一致
+        for name in job2.tables:
+            with open(job1.tables[name].csv_path, "rb") as a, \
+                    open(job2.tables[name].csv_path, "rb") as b:
+                self.assertEqual(a.read(), b.read())
+        # ZIP 完整可独立下载：两份 CSV + manifest
+        with zipfile.ZipFile(mgr.zip_path_if_ready(job2.job_id)) as zf:
+            self.assertEqual(
+                sorted(zf.namelist()), ["details.csv", "manifest.json", "orders.csv"]
+            )
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest["reuse_source_job_id"], job1.job_id)
+        self.assertEqual(manifest["tables"]["orders"]["action"], "reused")
+
+        # 第三单：从第二单（也是复用单）继续复用，形成链式
+        job3 = await mgr.create_job()
+        await _wait_done(job3, timeout=10)
+        self.assertEqual(job3.reuse_source_job_id, job2.job_id)
+        for t in job3.tables.values():
+            self.assertEqual(t.action, "reused")
+        await mgr.stop()
+
+    @async_test
+    async def test_11_committed_write_copies_only_changed_table(self):
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 两单之间只写 orders（已提交）
+        backend.business_write(orders=5, details=0)
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+
+        orders, details = job2.tables["orders"], job2.tables["details"]
+        self.assertEqual(orders.action, "copied")   # 变更表实际 COPY
+        self.assertEqual(orders.attempts, 1)
+        self.assertEqual(orders.rows_exported, 2005)
+        self.assertEqual(details.action, "reused")  # 未变更表复用
+        self.assertEqual(details.attempts, 0)
+        # orders 的 CSV 是新导出的（2005 行），details 与上一单一致
+        self.assertEqual(_count_data_rows(orders.csv_path), 2005)
+        with open(job1.tables["details"].csv_path, "rb") as a, \
+                open(details.csv_path, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        await mgr.stop()
+
+    @async_test
+    async def test_12_rolled_back_and_uncommitted_writes_do_not_block_reuse(self):
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 已回滚的写入：不计数，不妨碍复用
+        backend.begin_write()
+        backend.stage_write(orders=10, details=10)
+        backend.rollback_write()
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        for t in job2.tables.values():
+            self.assertEqual(t.action, "reused")
+
+        # 未提交的写入：对快照不可见，也不妨碍复用
+        backend.begin_write()
+        backend.stage_write(orders=10, details=0)
+        job3 = await mgr.create_job()
+        await _wait_done(job3, timeout=10)
+        for t in job3.tables.values():
+            self.assertEqual(t.action, "reused")
+
+        # 提交之后：下一单就能看到，变更表实际 COPY
+        backend.commit_write()
+        job4 = await mgr.create_job()
+        await _wait_done(job4, timeout=10)
+        self.assertEqual(job4.tables["orders"].action, "copied")
+        self.assertEqual(job4.tables["orders"].rows_exported, 2010)
+        self.assertEqual(job4.tables["details"].action, "reused")
+        await mgr.stop()
+
+    @async_test
+    async def test_13_write_committed_after_snapshot_still_reused(self):
+        """取快照后、判定前提交的写入：本单不可见（照复用），下一单才 COPY。"""
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 钩子：快照刚拿到、复用判定之前提交一笔写入
+        async def write_after_snapshot(job):
+            backend.business_write(orders=7, details=70)
+
+        mgr.on_snapshot_acquired = write_after_snapshot
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        mgr.on_snapshot_acquired = None
+
+        # 该写入对本单快照不可见 -> 两表都复用，行数仍是旧版本
+        for name, t in job2.tables.items():
+            self.assertEqual(t.action, "reused", f"{name} 应复用")
+        self.assertEqual(job2.tables["orders"].rows_exported, 2000)
+
+        # 下一单的快照能看到这笔已提交写入 -> 两表都实际 COPY
+        job3 = await mgr.create_job()
+        await _wait_done(job3, timeout=10)
+        self.assertEqual(job3.tables["orders"].action, "copied")
+        self.assertEqual(job3.tables["details"].action, "copied")
+        self.assertEqual(job3.tables["orders"].rows_exported, 2007)
+        self.assertEqual(job3.tables["details"].rows_exported, 200_070)
+        await mgr.stop()
+
+    @async_test
+    async def test_14_missing_source_zip_falls_back_to_copy(self):
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 找不到旧包 -> 整单照常全量 COPY
+        os.remove(job1.zip_path)
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        for t in job2.tables.values():
+            self.assertEqual(t.action, "copied")
+            self.assertEqual(t.attempts, 1)
+        self.assertIsNone(job2.reuse_source_job_id)
+        await mgr.stop()
+
+    @async_test
+    async def test_15_incomplete_source_csv_falls_back_per_table(self):
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 篡改旧包：details.csv 被截断（与 manifest 记录不符），orders.csv 完好
+        with zipfile.ZipFile(job1.zip_path) as zf:
+            manifest_bytes = zf.read("manifest.json")
+            orders_csv = zf.read("orders.csv")
+        with zipfile.ZipFile(job1.zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", manifest_bytes)
+            zf.writestr("orders.csv", orders_csv)
+            zf.writestr("details.csv", b"id,data\n1,truncated\n")
+
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        # 完好的 orders 复用；读不完整的 details 照常从本单快照 COPY
+        self.assertEqual(job2.tables["orders"].action, "reused")
+        self.assertEqual(job2.tables["details"].action, "copied")
+        self.assertEqual(job2.tables["details"].rows_exported, 200_000)
+        self.assertEqual(_count_data_rows(job2.tables["details"].csv_path), 200_000)
+        await mgr.stop()
+
+    @async_test
+    async def test_16_fail_tables_forced_to_copy_even_when_unchanged(self):
+        backend = FakeBackend(chunk_delay=0.005, chunks=10)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+
+        # 建单指定 details 模拟断线：该表照常 COPY（不参与复用），orders 复用
+        job2 = await mgr.create_job(fail_tables=["details"])
+        await _wait_table(job2, "details", TableStatus.FAILED, timeout=10)
+        self.assertEqual(job2.tables["orders"].action, "reused")
+        self.assertEqual(job2.tables["orders"].attempts, 0)
+        self.assertEqual(job2.tables["details"].action, "copied")
+
+        # 补读仍用原快照，成功后整单完成
+        await mgr.retry_table(job2.job_id, "details")
+        await _wait_done(job2, timeout=10)
+        self.assertEqual(job2.tables["details"].attempts, 2)
+        self.assertEqual(job2.tables["details"].action, "copied")
+        snaps = {snap for snap, _, _ in backend.export_attempts}
+        self.assertEqual(snaps, {job1.snapshot_id, job2.snapshot_id})
+        # job2 的 ZIP 同样完整（复用的 orders + 补读的 details）
+        with zipfile.ZipFile(mgr.zip_path_if_ready(job2.job_id)) as zf:
+            self.assertEqual(
+                sorted(zf.namelist()), ["details.csv", "manifest.json", "orders.csv"]
+            )
+        await mgr.stop()
+
+    @async_test
+    async def test_17_tracking_not_ready_falls_back_to_full_copy(self):
+        """写入计数未就绪（元数据装不上）：复用判定失败 -> 每单都全量 COPY。"""
+        backend = FakeBackend(chunk_delay=0.005)
+        backend.tracking_ready = False
+        mgr = self.make_manager(backend)
+        await mgr.start()
+
+        job1 = await mgr.create_job()
+        await _wait_done(job1, timeout=10)
+        job2 = await mgr.create_job()
+        await _wait_done(job2, timeout=10)
+        for t in job2.tables.values():
+            self.assertEqual(t.action, "copied")
+            self.assertEqual(t.attempts, 1)
+        self.assertIsNone(job2.reuse_source_job_id)
+        await mgr.stop()
+
+    @async_test
+    async def test_18_no_reuse_across_service_restarts(self):
+        """复用登记只在进程内存：模拟重启（新 manager、同磁盘目录）后首单全量 COPY。"""
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr1 = self.make_manager(backend)
+        await mgr1.start()
+        job1 = await mgr1.create_job()
+        await _wait_done(job1, timeout=10)
+        self.assertTrue(os.path.exists(job1.zip_path))  # 旧 ZIP 还在磁盘上
+        await mgr1.stop()
+
+        # 新 manager = 新一次服务运行：即使旧 ZIP 在磁盘上也不做复用来源
+        mgr2 = self.make_manager(backend)
+        await mgr2.start()
+        job2 = await mgr2.create_job()
+        await _wait_done(job2, timeout=10)
+        for t in job2.tables.values():
+            self.assertEqual(t.action, "copied")
+        self.assertIsNone(job2.reuse_source_job_id)
+        # 同一运行内的下一单恢复复用
+        job3 = await mgr2.create_job()
+        await _wait_done(job3, timeout=10)
+        for t in job3.tables.values():
+            self.assertEqual(t.action, "reused")
+        await mgr2.stop()
+
+
+# ---------------- 辅助函数 ----------------
 async def _wait_table(job, name: str, status: TableStatus, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

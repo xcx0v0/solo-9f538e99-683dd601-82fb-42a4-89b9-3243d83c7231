@@ -10,18 +10,31 @@ PostgreSQL 相关操作被抽象成 Backend 协议注入，因此本模块可以
    其 CSV 原样沿用。
 3. 快照失效（holder 连接被终止等）或窗口到期仍未导齐 -> 整单 FAILED 并释放快照。
 4. 两张表都 DONE 才生成 ZIP，否则下载接口拒绝。
+5. 增量复用：建单拿到快照后，在同一快照事务内读元数据小表（各表已提交写入计数，
+   不扫描业务表），与"本次服务运行内最新发布的 ZIP"里的 manifest.json 比对：
+   计数变多（或表结构/表 oid 变化）-> 该表从本单快照实际 COPY；
+   计数一致 -> 直接解出来源 ZIP 里的 CSV 复用（校验 sha256/行数/字节数，
+   读不完整则该表回退 COPY）。找不到旧包 -> 整单全量 COPY。
+6. 建单时指定模拟断线的表（fail_tables）不参与复用，照常 COPY，补读仍用原快照。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import time
-from typing import Callable, Optional, Protocol
+import zipfile
+from typing import Awaitable, Callable, Optional, Protocol
 
 from .models import BackupJob, JobStatus, TableState, TableStatus
 
 logger = logging.getLogger("backup.manager")
+
+# ZIP 内清单文件名：记录每表 复用/实际COPY、行数、摘要、写入计数等，
+# 既给 /docs 作业详情看，也作为下一单复用判定的来源数据
+MANIFEST_NAME = "manifest.json"
 
 
 class TableExportError(Exception):
@@ -63,6 +76,34 @@ class Backend(Protocol):
         用于模拟读表断线。断线产生的 .partial 文件由管理器清理。
         """
 
+    async def read_write_counters(
+        self, job: BackupJob, table_names: list[str]
+    ) -> dict[str, int]:
+        """在 job 快照所属事务内读各表已提交写入计数（物理表名 -> 次数）。
+
+        只读元数据小表，不扫描业务表；未提交/已回滚的写入不计入。
+        """
+
+    async def read_table_schema(self, job: BackupJob, table_name: str) -> dict:
+        """同一快照事务内读表结构信息：{"oid", "columns", "tracking"}。
+
+        oid 用于识别表被 DROP/重建；columns 用于识别列级 DDL；
+        tracking 表示该表的写入计数触发器仍在（被重建且未重挂时不得复用）。
+        """
+
+
+class _PublishedZip:
+    """本次服务运行内最新发布（可下载）的 ZIP，作为下一单的复用来源。
+
+    只存在于进程内存：服务重启后不跨运行复用，首单自然全量 COPY。
+    """
+
+    __slots__ = ("job_id", "zip_path")
+
+    def __init__(self, job_id: str, zip_path: str) -> None:
+        self.job_id = job_id
+        self.zip_path = zip_path
+
 
 class BackupManager:
     def __init__(
@@ -83,6 +124,10 @@ class BackupManager:
         self._state_locks: dict[str, asyncio.Lock] = {}
         # 每张表挂起的断线模拟标记：job_id -> {table_name, ...}
         self._pending_faults: dict[str, set[str]] = {}
+        # 本次服务运行内最新发布的 ZIP（复用来源；重启后为空，首单全量 COPY）
+        self._latest_published: Optional[_PublishedZip] = None
+        # 测试钩子：快照刚拿到、复用判定之前调用，用于"取快照后提交写入"场景
+        self.on_snapshot_acquired: Optional[Callable[[BackupJob], Awaitable[None]]] = None
         self._sweeper_task: Optional[asyncio.Task] = None
         os.makedirs(self.backup_dir, exist_ok=True)
 
@@ -142,10 +187,143 @@ class BackupManager:
         job.snapshot_holder_pid = holder_pid
         logger.info("job %s acquired snapshot %s (pid=%s)", job.job_id, snapshot_id, holder_pid)
 
-        # 2) 两张表各自起任务，从同一快照并行导出
-        for logical_name in job.tables:
-            asyncio.create_task(self._run_export(job.job_id, logical_name))
+        # 测试钩子：快照刚拿到、复用判定之前的精确时点（"取快照后提交写入"场景）
+        if self.on_snapshot_acquired is not None:
+            try:
+                await self.on_snapshot_acquired(job)
+            except Exception:
+                logger.exception("on_snapshot_acquired hook failed")
+
+        # 2) 增量复用判定：只读元数据小表与系统目录（同一快照事务），不扫描业务表。
+        #    判定异常不致命：回退为全量 COPY，语义与旧版本一致。
+        try:
+            await self._apply_reuse(job, set(fail_tables or ()))
+        except Exception:
+            logger.exception("job %s 复用判定异常，整单回退为全量 COPY", job.job_id)
+            for t in job.tables.values():
+                if t.action is None:
+                    t.action = "copied"
+
+        # 3) 仍需 COPY 的表各自起任务，从同一快照并行导出；已复用的表不再触碰
+        for logical_name, table in job.tables.items():
+            if not table.is_done():
+                asyncio.create_task(self._run_export(job.job_id, logical_name))
+
+        # 4) 全部表都复用时没有导出任务，直接收尾（释放快照、打包、登记发布）
+        async with self._state_locks[job.job_id]:
+            if job.status is JobStatus.RUNNING and job.all_tables_done():
+                await self._complete_job(job)
         return job
+
+    # ---------------- 增量复用 ----------------
+
+    async def _apply_reuse(self, job: BackupJob, forced_copy: set[str]) -> None:
+        """在同一快照事务内做复用判定，并把可复用表的 CSV 从来源 ZIP 解出来。
+
+        判定只读元数据小表（已提交写入计数）与系统目录（oid/列清单/触发器），
+        不扫描业务表。任何一步不满足，该表保持 action="copied" 走正常 COPY。
+        """
+        physical_names = [t.table_name for t in job.tables.values()]
+        counts = await self.backend.read_write_counters(job, physical_names)
+        schemas = {
+            t.table_name: await self.backend.read_table_schema(job, t.table_name)
+            for t in job.tables.values()
+        }
+        for t in job.tables.values():
+            t.write_count_seen = counts.get(t.table_name, 0)
+            meta = schemas.get(t.table_name) or {}
+            t.table_oid = meta.get("oid")
+            t.columns_seen = meta.get("columns")
+            t.action = "copied"  # 默认实际 COPY；下面满足条件才改复用
+
+        # 复用来源：本次服务运行中、建单时刻最新发布的 ZIP
+        source = self._latest_published
+        manifest = self._read_source_manifest(source) if source else None
+        if source is None or manifest is None:
+            if source is not None:
+                logger.warning(
+                    "job %s 来源 ZIP 找不到或读不出（%s），整单回退全量 COPY",
+                    job.job_id, source.zip_path,
+                )
+            return
+        job.reuse_source_job_id = source.job_id
+        src_tables = manifest.get("tables") or {}
+
+        for name, table in job.tables.items():
+            if name in forced_copy:
+                continue  # 建单时指定模拟断线的表：照常 COPY，不参与复用
+            entry = src_tables.get(name)
+            if not isinstance(entry, dict):
+                continue
+            meta = schemas[table.table_name]
+            if not meta.get("tracking"):
+                continue  # 计数触发器不在（表被重建过等），计数不可信 -> COPY
+            if table.write_count_seen is None or \
+                    entry.get("write_count") != table.write_count_seen:
+                continue  # 本单快照多看到已提交写入（或计数异常回退）-> COPY
+            if table.table_oid is None or entry.get("table_oid") != table.table_oid:
+                continue  # 表被 DROP/重建（oid 变化）-> COPY
+            if not table.columns_seen or entry.get("columns") != table.columns_seen:
+                continue  # 列结构变化（DDL 不计写入计数，这里兜底）-> COPY
+            # 从来源 ZIP 解出该表 CSV 并校验完整性；读不完整则照常 COPY
+            self._materialize_reused_csv(job, table, source, entry)
+
+    @staticmethod
+    def _read_source_manifest(source: Optional[_PublishedZip]) -> Optional[dict]:
+        """从来源 ZIP 读 manifest.json；找不到旧包或读不出来都返回 None。"""
+        if source is None or not os.path.exists(source.zip_path):
+            return None
+        try:
+            with zipfile.ZipFile(source.zip_path) as zf:
+                with zf.open(MANIFEST_NAME) as fp:
+                    manifest = json.loads(fp.read().decode("utf-8"))
+            return manifest if isinstance(manifest, dict) else None
+        except Exception:
+            logger.exception("读取来源 ZIP %s 的 %s 失败", source.zip_path, MANIFEST_NAME)
+            return None
+
+    def _materialize_reused_csv(
+        self, job: BackupJob, table: TableState, source: _PublishedZip, entry: dict
+    ) -> bool:
+        """把来源 ZIP 里该表的 CSV 解到本单目录并校验；失败返回 False（照常 COPY）。"""
+        arcname = entry.get("csv") or f"{table.name}.csv"
+        final_path, _ = self._csv_paths(job, table)
+        tmp_path = final_path + ".reusing"
+        try:
+            digest = hashlib.sha256()
+            size = 0
+            newlines = 0
+            # zipfile 读取时自动校验 CRC32，截断/损坏会抛 BadZipFile
+            with zipfile.ZipFile(source.zip_path) as zf:
+                with zf.open(arcname) as src, open(tmp_path, "wb") as dst:
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        dst.write(chunk)
+                        digest.update(chunk)
+                        size += len(chunk)
+                        newlines += chunk.count(b"\n")
+            rows = max(0, newlines - 1)  # HEADER 占一行
+            sha256 = digest.hexdigest()
+            # 完整性校验：行数/字节数/摘要任一不符都视为"读不完整"
+            if entry.get("rows") is not None and entry["rows"] != rows:
+                raise ValueError(f"行数不符 manifest={entry['rows']} actual={rows}")
+            if entry.get("bytes") is not None and entry["bytes"] != size:
+                raise ValueError(f"字节数不符 manifest={entry['bytes']} actual={size}")
+            if entry.get("sha256") and entry["sha256"] != sha256:
+                raise ValueError("sha256 不符")
+            os.replace(tmp_path, final_path)
+        except Exception as exc:
+            self._remove_quietly(tmp_path)
+            logger.warning(
+                "job %s 复用 %s 失败（%s），该表照常从本单快照 COPY",
+                job.job_id, arcname, exc,
+            )
+            return False
+        table.mark_reused(final_path, rows, size, source.job_id, sha256)
+        logger.info(
+            "job %s 表 %s 复用 job %s 的 CSV（%s 行，已提交写入计数未变）",
+            job.job_id, table.name, source.job_id, rows,
+        )
+        return True
 
     def _csv_paths(self, job: BackupJob, table: TableState) -> tuple[str, str]:
         job_dir = os.path.join(self.backup_dir, job.job_id)
@@ -213,7 +391,8 @@ class BackupManager:
                     self._remove_quietly(partial_path)
                     return
                 os.replace(partial_path, final_path)
-                table.mark_done(final_path, result.rows, result.size_bytes)
+                digest = self._sha256_path(final_path)
+                table.mark_done(final_path, result.rows, result.size_bytes, sha256=digest)
                 logger.info(
                     "job %s table %s DONE rows=%s", job_id, table_name, result.rows
                 )
@@ -335,7 +514,10 @@ class BackupManager:
         # 数据已全部落盘，快照不再需要
         await self._safe_release(job)
         # 两份 CSV 齐备 -> 打包 ZIP，开放下载
-        self.build_zip_when_ready(job)
+        zip_path = self.build_zip_when_ready(job)
+        if zip_path:
+            # 登记为本次服务运行内最新发布的 ZIP，作为下一单的复用来源
+            self._latest_published = _PublishedZip(job.job_id, zip_path)
         logger.info("job %s 全部表导出完成，快照已释放，ZIP 已打包", job.job_id)
 
     async def _fail_job(self, job: BackupJob, reason: str) -> None:
@@ -373,15 +555,55 @@ class BackupManager:
         return job.zip_path
 
     def build_zip_when_ready(self, job: BackupJob) -> Optional[str]:
-        """两张表都 DONE 后打包；否则返回 None。"""
+        """两张表都 DONE 后打包（CSV + manifest.json）；否则返回 None。"""
         if not job.all_tables_done():
             return None
-        import zipfile
+        job_dir = os.path.join(self.backup_dir, job.job_id)
+        manifest = self._build_manifest(job)
+        manifest_path = os.path.join(job_dir, MANIFEST_NAME)
+        with open(manifest_path, "w", encoding="utf-8") as fp:
+            json.dump(manifest, fp, ensure_ascii=False, indent=2)
 
-        zip_path = os.path.join(self.backup_dir, job.job_id, f"backup_{job.job_id}.zip")
+        zip_path = os.path.join(job_dir, f"backup_{job.job_id}.zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for table in job.tables.values():
                 assert table.csv_path and os.path.exists(table.csv_path)
                 zf.write(table.csv_path, arcname=os.path.basename(table.csv_path))
+            zf.write(manifest_path, arcname=MANIFEST_NAME)
         job.zip_path = zip_path
+        job.manifest = manifest
         return zip_path
+
+    @staticmethod
+    def _build_manifest(job: BackupJob) -> dict:
+        """清单：既写入 ZIP 供下载方查看，也是下一单复用判定的来源数据。"""
+        return {
+            "format": 1,
+            "job_id": job.job_id,
+            "created_at_unix": time.time(),
+            "snapshot_id": job.snapshot_id,
+            "reuse_source_job_id": job.reuse_source_job_id,
+            "tables": {
+                name: {
+                    "table_name": t.table_name,
+                    "action": t.action,  # copied=实际 COPY / reused=复用来源 ZIP
+                    "csv": f"{name}.csv",
+                    "rows": t.rows_exported,
+                    "bytes": t.bytes_exported,
+                    "sha256": t.csv_sha256,
+                    "write_count": t.write_count_seen,
+                    "table_oid": t.table_oid,
+                    "columns": t.columns_seen,
+                    "source_job_id": t.reuse_source_job_id,
+                }
+                for name, t in job.tables.items()
+            },
+        }
+
+    @staticmethod
+    def _sha256_path(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fp:
+            for chunk in iter(lambda: fp.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()

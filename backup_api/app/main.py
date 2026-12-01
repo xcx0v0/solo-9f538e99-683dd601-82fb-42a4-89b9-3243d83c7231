@@ -29,9 +29,12 @@ app = FastAPI(
         "- 两张表各走独立连接、复用同一快照，业务写入照常不受影响；\n"
         "- 单表断线后 30 秒补读窗口内可单独重试，已导好的表不重读；\n"
         "- 快照失效或窗口到期 -> 整单失败并释放快照；\n"
-        "- 两份 CSV 齐备才开放 ZIP 下载。"
+        "- 两份 CSV 齐备才开放 ZIP 下载；\n"
+        "- 增量复用：同一服务运行内，建单时与最新发布的 ZIP 比对各表"
+        "已提交写入计数（只读元数据小表，不扫业务表），没改动的表直接复用旧 CSV，"
+        "作业详情里每表标明 copied（实际 COPY）/ reused（复用）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 manager: Optional[BackupManager] = None
@@ -42,13 +45,18 @@ backend: Optional[PgBackend] = None
 async def _startup() -> None:
     global manager, backend
     backend = PgBackend(settings.pg_dsn, copy_itersize=settings.copy_itersize)
+    # 安装写入计数元数据 + 触发器（幂等）；失败时增量复用自动禁用，全部实际 COPY
+    await backend.ensure_tracking(EXPORT_TABLES.values())
     manager = BackupManager(
         backend=backend,
         backup_dir=settings.backup_dir,
         retry_window_seconds=settings.retry_window_seconds,
     )
     await manager.start()
-    logger.info("backup manager started, backup_dir=%s", settings.backup_dir)
+    logger.info(
+        "backup manager started, backup_dir=%s, incremental_reuse=%s",
+        settings.backup_dir, backend.tracking_ready,
+    )
 
 
 @app.on_event("shutdown")
@@ -99,6 +107,7 @@ async def get_tables():
     return {
         "export_tables": EXPORT_TABLES,
         "retry_window_seconds": mgr.retry_window,
+        "incremental_reuse": bool(backend and backend.tracking_ready),
         "active_jobs": [j.job_id for j in jobs if j.status is JobStatus.RUNNING],
         "jobs": [j.to_dict() for j in jobs],
     }
@@ -109,7 +118,8 @@ async def list_jobs():
     return [j.to_dict() for j in _require_manager().list_jobs()]
 
 
-@app.get("/jobs/{job_id}", tags=["查询"], summary="查询单个作业及各表状态")
+@app.get("/jobs/{job_id}", tags=["查询"],
+         summary="查询单个作业及各表状态（含每表 copied/reused 标记）")
 async def get_job(job_id: str):
     try:
         job = _require_manager().get_job(job_id)
@@ -127,7 +137,8 @@ async def get_job(job_id: str):
 
 # ---------------- 备份主流程 ----------------
 
-@app.post("/backups", status_code=202, tags=["备份"], summary="发起备份（同快照并行导出两表）")
+@app.post("/backups", status_code=202, tags=["备份"],
+          summary="发起备份（同快照并行导出；未变更的表自动复用最新发布的 ZIP）")
 async def create_backup(req: CreateBackupRequest):
     mgr = _require_manager()
     try:

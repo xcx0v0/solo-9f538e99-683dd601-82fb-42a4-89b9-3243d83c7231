@@ -13,6 +13,8 @@ services:
       # 容器首次初始化（数据卷为空）时自动执行，建样例库
       - ./sql/01_sample_schema.sql:/docker-entrypoint-initdb.d/01_sample_schema.sql:ro
       - ./sql/02_seed_data.sql:/docker-entrypoint-initdb.d/02_seed_data.sql:ro
+      # 增量复用的写入计数元数据（触发器）；API 启动时也会幂等重装
+      - ./sql/03_write_tracking.sql:/docker-entrypoint-initdb.d/03_write_tracking.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U backup -d appdb"]
       interval: 3s

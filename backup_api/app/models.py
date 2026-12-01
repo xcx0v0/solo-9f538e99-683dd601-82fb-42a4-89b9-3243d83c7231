@@ -5,6 +5,10 @@
   表 table：PENDING -> EXPORTING -> DONE
                      \-> FAILED（断线）-> EXPORTING（补读）-> DONE
                                        \-> FAILED（窗口到期/快照失效，整单失败）
+
+增量复用：每张表最终要么 action="copied"（从本单快照实际 COPY），
+要么 action="reused"（本单快照看到的已提交写入计数与来源备份一致，
+直接复用来源 ZIP 里的 CSV）。
 """
 from __future__ import annotations
 
@@ -43,21 +47,45 @@ class TableState:
     csv_path: Optional[str] = None  # 落盘成功后的最终 CSV 路径
     rows_exported: int = 0
     bytes_exported: int = 0
-    attempts: int = 0               # 含首次导出在内的尝试次数
+    attempts: int = 0               # 含首次导出在内的 COPY 尝试次数（复用的表恒为 0）
     last_error: Optional[str] = None
     # 最近一次断线时间；None 表示当前没有未恢复的断线
     failed_at: Optional[float] = None
+    # ---- 增量复用判定结果 ----
+    # "copied"=从本单快照实际 COPY；"reused"=复用来源 ZIP 的 CSV；None=尚未判定
+    action: Optional[str] = None
+    reuse_source_job_id: Optional[str] = None   # 复用来源作业 id（仅 reused 时有值）
+    write_count_seen: Optional[int] = None      # 本单快照看到的该表已提交写入计数
+    table_oid: Optional[int] = None             # 本单快照看到的 pg_class oid（表重建兜底）
+    columns_seen: Optional[list[str]] = None    # 本单快照看到的列清单（DDL 兜底）
+    csv_sha256: Optional[str] = None            # 最终 CSV 摘要，写入清单供下一单校验
 
     def mark_exporting(self) -> None:
         self.attempts += 1
         self.status = TableStatus.EXPORTING
         self.last_error = None
 
-    def mark_done(self, csv_path: str, rows: int, size: int) -> None:
+    def mark_done(self, csv_path: str, rows: int, size: int,
+                  sha256: Optional[str] = None) -> None:
         self.status = TableStatus.DONE
         self.csv_path = csv_path
         self.rows_exported = rows
         self.bytes_exported = size
+        self.csv_sha256 = sha256
+        self.action = "copied"
+        self.failed_at = None
+        self.last_error = None
+
+    def mark_reused(self, csv_path: str, rows: int, size: int,
+                    source_job_id: str, sha256: Optional[str]) -> None:
+        """复用来源 ZIP 的 CSV：直接 DONE，不发起 COPY（attempts 保持 0）。"""
+        self.status = TableStatus.DONE
+        self.csv_path = csv_path
+        self.rows_exported = rows
+        self.bytes_exported = size
+        self.csv_sha256 = sha256
+        self.action = "reused"
+        self.reuse_source_job_id = source_job_id
         self.failed_at = None
         self.last_error = None
 
@@ -82,6 +110,10 @@ class BackupJob:
     fail_reason: Optional[str] = None
     # 快照是否已确认失效（holder 连接断开 / PG 报错）
     snapshot_dead: bool = False
+    # 本单实际使用的复用来源作业 id（来源 ZIP 不可读或没有来源时为 None）
+    reuse_source_job_id: Optional[str] = None
+    # 打包时生成的清单（同时写入 ZIP 内的 manifest.json）
+    manifest: Optional[dict] = None
 
     @staticmethod
     def new() -> "BackupJob":
@@ -111,10 +143,15 @@ class BackupJob:
             "snapshot_dead": self.snapshot_dead,
             "fail_reason": self.fail_reason,
             "zip_available": self.zip_path is not None,
+            "reuse_source_job_id": self.reuse_source_job_id,
             "tables": {
                 name: {
                     "table": t.table_name,
                     "status": t.status.value,
+                    # "copied"=本单快照实际 COPY；"reused"=复用来源 ZIP；None=未判定
+                    "action": t.action,
+                    "reuse_source_job_id": t.reuse_source_job_id,
+                    "write_count_seen": t.write_count_seen,
                     "csv_path": t.csv_path,
                     "rows_exported": t.rows_exported,
                     "bytes_exported": t.bytes_exported,
